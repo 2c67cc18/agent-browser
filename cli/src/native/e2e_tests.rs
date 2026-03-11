@@ -1520,6 +1520,106 @@ async fn e2e_profile_cookie_persistence() {
     let _ = std::fs::remove_dir_all(&profile_dir);
 }
 
+#[tokio::test]
+#[ignore]
+async fn e2e_window_target_restores_active_window() {
+    let mut state = DaemonState::new();
+
+    let resp = execute_command(
+        &json!({ "id": "1", "action": "launch", "headless": true }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(&json!({ "id": "2", "action": "window_new" }), &mut state).await;
+    assert_success(&resp);
+
+    let resp = execute_command(&json!({ "id": "3", "action": "window_list" }), &mut state).await;
+    assert_success(&resp);
+    let windows = get_data(&resp)["windows"]
+        .as_array()
+        .expect("window_list should return an array");
+    assert_eq!(windows.len(), 2, "Expected two windows after window_new");
+
+    let active_target = windows
+        .iter()
+        .find(|window| window["active"] == true)
+        .and_then(|window| window["targetId"].as_str())
+        .expect("Expected one active window")
+        .to_string();
+    let inactive_target = windows
+        .iter()
+        .find(|window| window["targetId"].as_str() != Some(active_target.as_str()))
+        .and_then(|window| window["targetId"].as_str())
+        .expect("Expected one non-active window")
+        .to_string();
+
+    let resp = execute_command(
+        &json!({
+            "id": "4",
+            "action": "setcontent",
+            "html": "<html><body><h1>Active Window</h1></body></html>"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({
+            "id": "5",
+            "action": "setcontent",
+            "targetId": inactive_target,
+            "html": "<html><body><h1>Targeted Window</h1></body></html>"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({
+            "id": "6",
+            "action": "evaluate",
+            "script": "document.body.textContent.trim()"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "Active Window");
+
+    let resp = execute_command(
+        &json!({
+            "id": "7",
+            "action": "evaluate",
+            "targetId": active_target,
+            "script": "document.body.textContent.trim()"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "Active Window");
+
+    let resp = execute_command(
+        &json!({
+            "id": "8",
+            "action": "evaluate",
+            "targetId": inactive_target,
+            "script": "document.body.textContent.trim()"
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"], "Targeted Window");
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 #[ignore]

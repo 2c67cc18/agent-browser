@@ -232,6 +232,7 @@ pub struct Flags {
     pub device: Option<String>,
     pub auto_connect: bool,
     pub session_name: Option<String>,
+    pub window: Option<String>,
     pub annotate: bool,
     pub color_scheme: Option<String>,
     pub download_path: Option<String>,
@@ -320,6 +321,7 @@ pub fn parse_flags(args: &[String]) -> Flags {
         session_name: env::var("AGENT_BROWSER_SESSION_NAME")
             .ok()
             .or(config.session_name),
+        window: None,
         annotate: env_var_is_truthy("AGENT_BROWSER_ANNOTATE") || config.annotate.unwrap_or(false),
         color_scheme: env::var("AGENT_BROWSER_COLOR_SCHEME")
             .ok()
@@ -518,6 +520,12 @@ pub fn parse_flags(args: &[String]) -> Flags {
                     i += 1;
                 }
             }
+            "--window" => {
+                if let Some(s) = args.get(i + 1) {
+                    flags.window = Some(s.clone());
+                    i += 1;
+                }
+            }
             "--annotate" => {
                 let (val, consumed) = parse_bool_arg(args, i);
                 flags.annotate = val;
@@ -645,6 +653,7 @@ pub fn clean_args(args: &[String]) -> Vec<String> {
         "--provider",
         "--device",
         "--session-name",
+        "--window",
         "--color-scheme",
         "--download-path",
         "--max-output",
@@ -717,6 +726,18 @@ mod tests {
     fn test_parse_no_headers_flag() {
         let flags = parse_flags(&args("open example.com"));
         assert!(flags.headers.is_none());
+    }
+
+    #[test]
+    fn test_parse_window_flag() {
+        let flags = parse_flags(&args("--window 12345 open example.com"));
+        assert_eq!(flags.window.as_deref(), Some("12345"));
+    }
+
+    #[test]
+    fn test_clean_args_removes_window_flag() {
+        let cleaned = clean_args(&args("--window 12345 open example.com"));
+        assert_eq!(cleaned, vec!["open", "example.com"]);
     }
 
     #[test]

@@ -565,6 +565,49 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         );
     }
 
+    let command_window_id = cmd.get("windowId").and_then(|v| v.as_i64());
+    let command_target_id = cmd.get("targetId").and_then(|v| v.as_str());
+    let should_temporarily_target = (command_window_id.is_some() || command_target_id.is_some())
+        && !matches!(
+            action,
+            "launch"
+                | "close"
+                | "window_list"
+                | "window_use"
+                | "window_close"
+                | "window_new"
+                | "credentials_set"
+                | "credentials_get"
+                | "credentials_delete"
+                | "credentials_list"
+                | "auth_save"
+                | "auth_show"
+                | "auth_delete"
+                | "auth_list"
+                | "state_list"
+                | "state_show"
+                | "state_clear"
+                | "state_clean"
+                | "state_rename"
+                | "device_list"
+        );
+
+    let previous_page_index = if should_temporarily_target {
+        let mgr = state.browser.as_mut().ok_or("Browser not launched");
+        match mgr {
+            Ok(mgr) => {
+                let previous = mgr.current_page_index();
+                if let Err(e) = mgr.window_use(command_window_id, command_target_id).await {
+                    return error_response(&id, &super::browser::to_ai_friendly_error(&e));
+                }
+                previous
+            }
+            Err(e) => return error_response(&id, &super::browser::to_ai_friendly_error(e)),
+        }
+    } else {
+        None
+    };
+
     let result = match action {
         "launch" => handle_launch(cmd, state).await,
         "navigate" => handle_navigate(cmd, state).await,
@@ -720,6 +763,12 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         "mouseup" => handle_mouseup(cmd, state).await,
         _ => Err(format!("Not yet implemented: {}", action)),
     };
+
+    if let Some(previous_index) = previous_page_index {
+        if let Some(ref mut mgr) = state.browser {
+            let _ = mgr.set_active_page_index(previous_index).await;
+        }
+    }
 
     match result {
         Ok(data) => success_response(&id, data),

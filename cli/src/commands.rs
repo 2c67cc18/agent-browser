@@ -2134,6 +2134,7 @@ mod tests {
             device: None,
             auto_connect: false,
             session_name: None,
+            window: None,
             cli_executable_path: false,
             cli_extensions: false,
             cli_profile: false,

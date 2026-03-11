@@ -441,6 +441,25 @@ impl BrowserManager {
             .ok_or_else(|| "No active page".to_string())
     }
 
+    pub fn current_page_index(&self) -> Option<usize> {
+        (!self.pages.is_empty()).then_some(self.active_page_index)
+    }
+
+    pub async fn set_active_page_index(&mut self, index: usize) -> Result<(), String> {
+        if index >= self.pages.len() {
+            return Err(format!(
+                "Page index {} out of range (0-{})",
+                index,
+                self.pages.len().saturating_sub(1)
+            ));
+        }
+
+        self.active_page_index = index;
+        let session_id = self.pages[index].session_id.clone();
+        self.enable_domains(&session_id).await?;
+        Ok(())
+    }
+
     pub fn prefers_background_windows(&self) -> bool {
         self.background_new_windows
     }
@@ -822,9 +841,7 @@ impl BrowserManager {
             })
             .ok_or_else(|| "Window not found".to_string())?;
 
-        self.active_page_index = index;
-        let session_id = self.pages[index].session_id.clone();
-        self.enable_domains(&session_id).await?;
+        self.set_active_page_index(index).await?;
 
         Ok(json!({
             "pageIndex": index,

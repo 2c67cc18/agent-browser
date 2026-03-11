@@ -167,6 +167,18 @@ fn parse_proxy(proxy_str: &str) -> serde_json::Value {
     })
 }
 
+fn apply_window_target(cmd: &mut serde_json::Value, window_ident: Option<&str>) {
+    let Some(window_ident) = window_ident else {
+        return;
+    };
+
+    if let Ok(window_id) = window_ident.parse::<i64>() {
+        cmd["windowId"] = json!(window_id);
+    } else {
+        cmd["targetId"] = json!(window_ident);
+    }
+}
+
 fn run_session(args: &[String], session: &str, json_mode: bool) {
     let subcommand = args.get(1).map(|s| s.as_str());
 
@@ -337,6 +349,8 @@ fn main() {
             exit(1);
         }
     };
+
+    apply_window_target(&mut cmd, flags.window.as_deref());
 
     // Handle --password-stdin for auth save
     if cmd.get("action").and_then(|v| v.as_str()) == Some("auth_save") {
@@ -905,6 +919,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_apply_window_target_numeric_id() {
+        let mut cmd = json!({});
+        apply_window_target(&mut cmd, Some("12345"));
+        assert_eq!(cmd["windowId"], 12345);
+        assert!(cmd.get("targetId").is_none());
+    }
+
+    #[test]
+    fn test_apply_window_target_target_id() {
+        let mut cmd = json!({});
+        apply_window_target(&mut cmd, Some("target-abc"));
+        assert_eq!(cmd["targetId"], "target-abc");
+        assert!(cmd.get("windowId").is_none());
+    }
 
     #[test]
     fn test_parse_proxy_simple() {
