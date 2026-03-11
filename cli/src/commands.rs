@@ -2146,6 +2146,12 @@ mod tests {
     }
 
     #[test]
+    fn test_window_new() {
+        let cmd = parse_command(&args("window new"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "window_new");
+    }
+
+    #[test]
     fn test_cookies_get_explicit() {
         let cmd = parse_command(&args("cookies get"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "cookies_get");
