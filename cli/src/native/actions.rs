@@ -686,6 +686,9 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         "multiselect" => handle_multiselect(cmd, state).await,
         "responsebody" => handle_responsebody(cmd, state).await,
         "waitfordownload" => handle_waitfordownload(cmd, state).await,
+        "window_list" => handle_window_list(state).await,
+        "window_use" => handle_window_use(cmd, state).await,
+        "window_close" => handle_window_close(cmd, state).await,
         "window_new" => handle_window_new(cmd, state).await,
         "diff_screenshot" => handle_diff_screenshot(cmd, state).await,
         "video_start" => handle_video_start(cmd, state).await,
@@ -4034,6 +4037,26 @@ async fn handle_waitfordownload(cmd: &Value, state: &DaemonState) -> Result<Valu
             Err(_) => return Err("Timeout waiting for download".to_string()),
         }
     }
+}
+
+async fn handle_window_list(state: &mut DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+    let windows = mgr.window_list().await?;
+    Ok(json!({ "windows": windows }))
+}
+
+async fn handle_window_use(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+    let window_id = cmd.get("windowId").and_then(|v| v.as_i64());
+    let target_id = cmd.get("targetId").and_then(|v| v.as_str());
+    mgr.window_use(window_id, target_id).await
+}
+
+async fn handle_window_close(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
+    let mgr = state.browser.as_mut().ok_or("Browser not launched")?;
+    let window_id = cmd.get("windowId").and_then(|v| v.as_i64());
+    let target_id = cmd.get("targetId").and_then(|v| v.as_str());
+    mgr.window_close(window_id, target_id).await
 }
 
 async fn handle_window_new(cmd: &Value, state: &mut DaemonState) -> Result<Value, String> {
