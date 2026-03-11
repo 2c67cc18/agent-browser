@@ -10,6 +10,7 @@
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tokio::sync::{Barrier, Mutex};
 
 use super::actions::{execute_command, DaemonState};
 use super::cdp::chrome::discover_cdp_url;
@@ -1617,6 +1618,126 @@ async fn e2e_window_target_restores_active_window() {
     assert_eq!(get_data(&resp)["result"], "Targeted Window");
 
     let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+}
+
+#[tokio::test]
+#[ignore]
+async fn e2e_window_target_serializes_concurrent_commands() {
+    let state = std::sync::Arc::new(Mutex::new(DaemonState::new()));
+
+    let inactive_target = {
+        let mut state_guard = state.lock().await;
+
+        let resp = execute_command(
+            &json!({ "id": "1", "action": "launch", "headless": true }),
+            &mut state_guard,
+        )
+        .await;
+        assert_success(&resp);
+
+        let resp =
+            execute_command(&json!({ "id": "2", "action": "window_new" }), &mut state_guard)
+                .await;
+        assert_success(&resp);
+
+        let resp =
+            execute_command(&json!({ "id": "3", "action": "window_list" }), &mut state_guard)
+                .await;
+        assert_success(&resp);
+        let windows = get_data(&resp)["windows"]
+            .as_array()
+            .expect("window_list should return an array");
+        assert_eq!(windows.len(), 2, "Expected two windows after window_new");
+
+        let active_target = windows
+            .iter()
+            .find(|window| window["active"] == true)
+            .and_then(|window| window["targetId"].as_str())
+            .expect("Expected one active window")
+            .to_string();
+        let inactive_target = windows
+            .iter()
+            .find(|window| window["targetId"].as_str() != Some(active_target.as_str()))
+            .and_then(|window| window["targetId"].as_str())
+            .expect("Expected one non-active window")
+            .to_string();
+
+        let resp = execute_command(
+            &json!({
+                "id": "4",
+                "action": "setcontent",
+                "html": "<html><body><h1>Active Window</h1></body></html>"
+            }),
+            &mut state_guard,
+        )
+        .await;
+        assert_success(&resp);
+
+        let resp = execute_command(
+            &json!({
+                "id": "5",
+                "action": "setcontent",
+                "targetId": inactive_target,
+                "html": "<html><body><h1>Targeted Window</h1></body></html>"
+            }),
+            &mut state_guard,
+        )
+        .await;
+        assert_success(&resp);
+
+        inactive_target
+    };
+
+    let barrier = std::sync::Arc::new(Barrier::new(2));
+
+    let delayed_targeted = {
+        let state = state.clone();
+        let barrier = barrier.clone();
+        let inactive_target = inactive_target.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            let mut state_guard = state.lock().await;
+            execute_command(
+                &json!({
+                    "id": "6",
+                    "action": "evaluate",
+                    "targetId": inactive_target,
+                    "script": "new Promise(resolve => setTimeout(() => resolve(document.body.textContent.trim()), 250))"
+                }),
+                &mut state_guard,
+            )
+            .await
+        })
+    };
+
+    let untargeted = {
+        let state = state.clone();
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            let mut state_guard = state.lock().await;
+            execute_command(
+                &json!({
+                    "id": "7",
+                    "action": "evaluate",
+                    "script": "document.body.textContent.trim()"
+                }),
+                &mut state_guard,
+            )
+            .await
+        })
+    };
+
+    let targeted_resp = delayed_targeted.await.unwrap();
+    let untargeted_resp = untargeted.await.unwrap();
+    assert_success(&targeted_resp);
+    assert_success(&untargeted_resp);
+    assert_eq!(get_data(&targeted_resp)["result"], "Targeted Window");
+    assert_eq!(get_data(&untargeted_resp)["result"], "Active Window");
+
+    let mut state_guard = state.lock().await;
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state_guard).await;
     assert_success(&resp);
 }
 

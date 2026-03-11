@@ -593,6 +593,9 @@ pub async fn execute_command(cmd: &Value, state: &mut DaemonState) -> Value {
         );
 
     let previous_page_index = if should_temporarily_target {
+        // The daemon serializes commands per session in native/daemon.rs, so
+        // this temporary switch/restore is not interleaved with another command
+        // from the same session daemon.
         let mgr = state.browser.as_mut().ok_or("Browser not launched");
         match mgr {
             Ok(mgr) => {

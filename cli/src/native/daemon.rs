@@ -168,6 +168,10 @@ where
                 let is_close = cmd.get("action").and_then(|v| v.as_str()) == Some("close");
 
                 let response = {
+                    // A session daemon executes one command at a time under this
+                    // mutex. That serialization is what makes temporary window
+                    // targeting safe even though the browser manager still has a
+                    // mutable active-page concept internally.
                     let mut s = state.lock().await;
                     execute_command(&cmd, &mut s).await
                 };
