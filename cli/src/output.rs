@@ -267,6 +267,33 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
             }
             return;
         }
+        // Windows
+        if let Some(windows) = data.get("windows").and_then(|v| v.as_array()) {
+            for (i, window) in windows.iter().enumerate() {
+                let title = window
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or("Untitled");
+                let url = window.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let active = window
+                    .get("active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let marker = if active {
+                    color::cyan("→")
+                } else {
+                    " ".to_string()
+                };
+                let window_id = window
+                    .get("windowId")
+                    .and_then(|v| v.as_i64())
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                println!("{} [{}] window {} - {} - {}", marker, i, window_id, title, url);
+            }
+            return;
+        }
         // Console logs
         if let Some(logs) = data.get("messages").and_then(|v| v.as_array()) {
             if opts.content_boundaries {
@@ -402,6 +429,36 @@ pub fn print_response_with_opts(resp: &Response, action: Option<&str>, opts: &Ou
                 _ => "Browser closed",
             };
             println!("{} {}", color::success_indicator(), label);
+            return;
+        }
+        if data.get("closedTargets").is_some() {
+            println!("{} Window closed", color::success_indicator());
+            return;
+        }
+        if matches!(action, Some("window_use"))
+            && data.get("windowId").is_some()
+            && data.get("targetId").is_some()
+        {
+            let window_id = data
+                .get("windowId")
+                .and_then(|v| v.as_i64())
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "?".to_string());
+            println!("{} Active window: {}", color::success_indicator(), window_id);
+            return;
+        }
+        if matches!(action, Some("window_new"))
+            && data.get("index").is_some()
+            && data.get("total").is_some()
+        {
+            let index = data.get("index").and_then(|v| v.as_i64()).unwrap_or(0);
+            let total = data.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
+            println!(
+                "{} Window opened [{} of {}]",
+                color::success_indicator(),
+                index,
+                total
+            );
             return;
         }
         // Recording start (has "started" field)
@@ -1774,6 +1831,9 @@ Manage browser windows.
 
 Operations:
   new                  Open new browser window
+  list                 List browser windows
+  use <id>             Switch active window by window id or target id
+  close <id>           Close window by window id or target id
 
 Global Options:
   --json               Output as JSON
@@ -1781,6 +1841,9 @@ Global Options:
 
 Examples:
   agent-browser window new
+  agent-browser window list
+  agent-browser window use 12345
+  agent-browser window close 12345
 "##
         }
 

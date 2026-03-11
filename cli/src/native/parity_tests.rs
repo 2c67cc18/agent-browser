@@ -163,6 +163,9 @@ const DOCUMENTED_ACTIONS: &[&str] = &[
     "multiselect",
     "responsebody",
     "waitfordownload",
+    "window_list",
+    "window_use",
+    "window_close",
     "window_new",
     "diff_screenshot",
     "video_start",
@@ -252,6 +255,9 @@ fn minimal_command(action: &str, id: &str) -> Value {
         }
         "tab_switch" | "tab_close" => {
             obj.insert("index".to_string(), json!(0));
+        }
+        "window_use" | "window_close" => {
+            obj.insert("windowId".to_string(), json!(1));
         }
         "viewport" | "user_agent" | "set_media" | "timezone" | "locale" | "geolocation"
         | "permissions" | "device" => {

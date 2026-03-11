@@ -742,6 +742,134 @@ impl BrowserManager {
             .collect()
     }
 
+    async fn window_id_for_target(&self, target_id: &str) -> Result<Option<i64>, String> {
+        let result = self
+            .client
+            .send_command(
+                "Browser.getWindowForTarget",
+                Some(json!({ "targetId": target_id })),
+                None,
+            )
+            .await?;
+        Ok(result.get("windowId").and_then(|v| v.as_i64()))
+    }
+
+    async fn refresh_window_ids(&mut self) -> Result<(), String> {
+        let target_ids: Vec<String> = self.pages.iter().map(|p| p.target_id.clone()).collect();
+        for (index, target_id) in target_ids.iter().enumerate() {
+            self.pages[index].window_id = self.window_id_for_target(target_id).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn window_list(&mut self) -> Result<Vec<Value>, String> {
+        self.refresh_window_ids().await?;
+
+        let mut windows = Vec::new();
+        let mut seen = HashSet::new();
+
+        for (page_index, page) in self.pages.iter().enumerate() {
+            let key = page
+                .window_id
+                .map(|id| format!("window:{id}"))
+                .unwrap_or_else(|| format!("target:{}", page.target_id));
+            if !seen.insert(key) {
+                continue;
+            }
+
+            windows.push(json!({
+                "index": windows.len(),
+                "pageIndex": page_index,
+                "windowId": page.window_id,
+                "targetId": page.target_id,
+                "sessionId": page.session_id,
+                "browserContextId": page.browser_context_id,
+                "title": page.title,
+                "url": page.url,
+                "type": page.target_type,
+                "active": page_index == self.active_page_index,
+            }));
+        }
+
+        Ok(windows)
+    }
+
+    pub async fn window_use(
+        &mut self,
+        window_id: Option<i64>,
+        target_id: Option<&str>,
+    ) -> Result<Value, String> {
+        self.refresh_window_ids().await?;
+
+        let index = self
+            .pages
+            .iter()
+            .position(|page| {
+                window_id.is_some_and(|id| page.window_id == Some(id))
+                    || target_id.is_some_and(|id| page.target_id == id)
+            })
+            .ok_or_else(|| "Window not found".to_string())?;
+
+        self.active_page_index = index;
+        let session_id = self.pages[index].session_id.clone();
+        self.enable_domains(&session_id).await?;
+
+        Ok(json!({
+            "pageIndex": index,
+            "windowId": self.pages[index].window_id,
+            "targetId": self.pages[index].target_id,
+        }))
+    }
+
+    pub async fn window_close(
+        &mut self,
+        window_id: Option<i64>,
+        target_id: Option<&str>,
+    ) -> Result<Value, String> {
+        self.refresh_window_ids().await?;
+
+        let target_ids: Vec<String> = self
+            .pages
+            .iter()
+            .filter(|page| {
+                window_id.is_some_and(|id| page.window_id == Some(id))
+                    || target_id.is_some_and(|id| page.target_id == id)
+            })
+            .map(|page| page.target_id.clone())
+            .collect();
+
+        if target_ids.is_empty() {
+            return Err("Window not found".to_string());
+        }
+
+        for target_id in &target_ids {
+            self.client
+                .send_command_typed::<_, Value>(
+                    "Target.closeTarget",
+                    &CloseTargetParams {
+                        target_id: target_id.clone(),
+                    },
+                    None,
+                )
+                .await?;
+            self.remove_page_by_target_id(target_id);
+        }
+
+        self.update_active_page_if_needed();
+
+        let active = self.pages.get(self.active_page_index).map(|page| {
+            json!({
+                "windowId": page.window_id,
+                "targetId": page.target_id,
+            })
+        });
+
+        Ok(json!({
+            "closedTargets": target_ids,
+            "active": active,
+        }))
+    }
+
     pub async fn tab_new(&mut self, url: Option<&str>) -> Result<Value, String> {
         let target_url = url.unwrap_or("about:blank");
 
