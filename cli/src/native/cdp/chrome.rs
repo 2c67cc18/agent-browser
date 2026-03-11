@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -5,16 +6,35 @@ use std::time::Duration;
 
 use super::types::BrowserVersionInfo;
 
+enum ChromeHandle {
+    Child(Child),
+    Pid(u32),
+}
+
+#[cfg(target_os = "macos")]
+struct ResolvedChromePath {
+    executable_path: PathBuf,
+    app_bundle: Option<PathBuf>,
+}
+
 pub struct ChromeProcess {
-    child: Child,
+    handle: ChromeHandle,
     pub ws_url: String,
+    temp_stderr_log: Option<PathBuf>,
     temp_user_data_dir: Option<PathBuf>,
 }
 
 impl ChromeProcess {
     pub fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        match &mut self.handle {
+            ChromeHandle::Child(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            ChromeHandle::Pid(pid) => {
+                force_kill_pid(*pid);
+            }
+        }
     }
 
     /// Wait for Chrome to exit on its own (after Browser.close CDP command),
@@ -25,10 +45,18 @@ impl ChromeProcess {
         let poll_interval = Duration::from_millis(50);
 
         while start.elapsed() < timeout {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => std::thread::sleep(poll_interval),
-                Err(_) => break,
+            match &mut self.handle {
+                ChromeHandle::Child(child) => match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(poll_interval),
+                    Err(_) => break,
+                },
+                ChromeHandle::Pid(pid) => {
+                    if !is_pid_running(*pid) {
+                        return;
+                    }
+                    std::thread::sleep(poll_interval);
+                }
             }
         }
 
@@ -39,6 +67,9 @@ impl ChromeProcess {
 impl Drop for ChromeProcess {
     fn drop(&mut self) {
         self.kill();
+        if let Some(ref path) = self.temp_stderr_log {
+            let _ = std::fs::remove_file(path);
+        }
         if let Some(ref dir) = self.temp_user_data_dir {
             for attempt in 0..3 {
                 match std::fs::remove_dir_all(dir) {
@@ -61,6 +92,7 @@ impl Drop for ChromeProcess {
 
 pub struct LaunchOptions {
     pub headless: bool,
+    pub no_activate: bool,
     pub executable_path: Option<String>,
     pub proxy: Option<String>,
     pub proxy_bypass: Option<String>,
@@ -79,6 +111,7 @@ impl Default for LaunchOptions {
     fn default() -> Self {
         Self {
             headless: true,
+            no_activate: false,
             executable_path: None,
             proxy: None,
             proxy_bypass: None,
@@ -97,12 +130,15 @@ impl Default for LaunchOptions {
 
 struct ChromeArgs {
     args: Vec<String>,
+    remote_debugging_port: u16,
     temp_user_data_dir: Option<PathBuf>,
 }
 
 fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
+    let remote_debugging_port = choose_remote_debugging_port(options)?;
+
     let mut args = vec![
-        "--remote-debugging-port=0".to_string(),
+        format!("--remote-debugging-port={}", remote_debugging_port),
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-background-networking".to_string(),
@@ -182,11 +218,39 @@ fn build_chrome_args(options: &LaunchOptions) -> Result<ChromeArgs, String> {
 
     Ok(ChromeArgs {
         args,
+        remote_debugging_port,
         temp_user_data_dir,
     })
 }
 
+fn choose_remote_debugging_port(options: &LaunchOptions) -> Result<u16, String> {
+    if should_allocate_fixed_remote_debugging_port(options) {
+        find_free_local_port()
+    } else {
+        Ok(0)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn should_allocate_fixed_remote_debugging_port(options: &LaunchOptions) -> bool {
+    options.no_activate && !options.headless
+}
+
+#[cfg(not(target_os = "macos"))]
+fn should_allocate_fixed_remote_debugging_port(_options: &LaunchOptions) -> bool {
+    false
+}
+
 pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
+    #[cfg(not(target_os = "macos"))]
+    if options.no_activate {
+        return Err("--no-activate is only supported on macOS native Chrome".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    let chrome = resolve_chrome_path(options.executable_path.as_deref())
+        .ok_or("Chrome not found. Install Chrome or use --executable-path.")?;
+    #[cfg(not(target_os = "macos"))]
     let chrome_path = match &options.executable_path {
         Some(p) => PathBuf::from(p),
         None => {
@@ -196,8 +260,19 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
 
     let ChromeArgs {
         args,
+        remote_debugging_port,
         temp_user_data_dir,
     } = build_chrome_args(options)?;
+
+    #[cfg(target_os = "macos")]
+    if options.no_activate && !options.headless {
+        return launch_chrome_without_activation(
+            &chrome,
+            &args,
+            remote_debugging_port,
+            temp_user_data_dir,
+        );
+    }
 
     let cleanup_temp_dir = |dir: &Option<PathBuf>| {
         if let Some(ref d) = dir {
@@ -205,7 +280,10 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
         }
     };
 
-    let mut child = Command::new(&chrome_path)
+    #[cfg(target_os = "macos")]
+    let chrome_path = &chrome.executable_path;
+
+    let mut child = Command::new(chrome_path)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -233,11 +311,218 @@ pub fn launch_chrome(options: &LaunchOptions) -> Result<ChromeProcess, String> {
     };
 
     Ok(ChromeProcess {
-        child,
+        handle: ChromeHandle::Child(child),
         ws_url,
+        temp_stderr_log: None,
         temp_user_data_dir,
     })
 }
+
+#[cfg(target_os = "macos")]
+fn launch_chrome_without_activation(
+    chrome: &ResolvedChromePath,
+    args: &[String],
+    remote_debugging_port: u16,
+    temp_user_data_dir: Option<PathBuf>,
+) -> Result<ChromeProcess, String> {
+    let cleanup_temp_dir = |dir: &Option<PathBuf>| {
+        if let Some(ref d) = dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    };
+
+    let app_bundle = chrome.app_bundle.as_ref().ok_or_else(|| {
+        format!(
+            "--no-activate requires a macOS .app bundle, but '{}' is not inside one",
+            chrome.executable_path.display()
+        )
+    })?;
+
+    let stderr_log_path =
+        std::env::temp_dir().join(format!("agent-browser-chrome-stderr-{}.log", uuid::Uuid::new_v4()));
+    File::create(&stderr_log_path)
+        .map_err(|e| format!("Failed to create temp Chrome stderr log: {}", e))?;
+
+    let status = Command::new("/usr/bin/open")
+        .arg("-g")
+        .arg("-n")
+        .arg("--stderr")
+        .arg(&stderr_log_path)
+        .arg("-a")
+        .arg(&app_bundle)
+        .arg("--args")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| {
+            cleanup_temp_dir(&temp_user_data_dir);
+            format!(
+                "Failed to launch Chrome without activation via open at '{}': {}",
+                app_bundle.display(),
+                e
+            )
+        })?;
+
+    if !status.success() {
+        cleanup_temp_dir(&temp_user_data_dir);
+        return Err(format!("Chrome launch via open failed with exit status {}", status));
+    }
+
+    let pid = wait_for_pid_by_remote_debugging_port(remote_debugging_port, Duration::from_secs(10))
+        .ok_or_else(
+        || {
+            cleanup_temp_dir(&temp_user_data_dir);
+            format!(
+                "Timed out locating the Chrome process for remote debugging port {}",
+                remote_debugging_port
+            )
+        },
+    )?;
+
+    let ws_url = wait_for_ws_url_from_stderr_file(&stderr_log_path, Duration::from_secs(30))
+        .ok_or_else(|| {
+            force_kill_pid(pid);
+            let _ = std::fs::remove_file(&stderr_log_path);
+            cleanup_temp_dir(&temp_user_data_dir);
+            "Timeout waiting for Chrome DevTools URL from redirected stderr".to_string()
+        })?;
+
+    Ok(ChromeProcess {
+        handle: ChromeHandle::Pid(pid),
+        ws_url,
+        temp_stderr_log: Some(stderr_log_path),
+        temp_user_data_dir,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_chrome_path(executable_path: Option<&str>) -> Option<ResolvedChromePath> {
+    match executable_path {
+        Some(path) => {
+            let executable_path = PathBuf::from(path);
+            Some(ResolvedChromePath {
+                app_bundle: app_bundle_for_executable(&executable_path),
+                executable_path,
+            })
+        }
+        None => find_chrome_install(),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn app_bundle_for_executable(executable: &Path) -> Option<PathBuf> {
+    executable.ancestors().find_map(|ancestor| {
+        ancestor.extension().is_some_and(|ext| ext == "app").then(|| ancestor.to_path_buf())
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_pid_by_remote_debugging_port(remote_debugging_port: u16, timeout: Duration) -> Option<u32> {
+    let needle = format!("--remote-debugging-port={}", remote_debugging_port);
+    let deadline = std::time::Instant::now() + timeout;
+
+    while std::time::Instant::now() < deadline {
+        if let Some(pid) = find_pid_by_command_substring(&needle) {
+            return Some(pid);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    None
+}
+
+fn find_free_local_port() -> Result<u16, String> {
+    // Reserve a port for the upcoming no-activate launch. This is still a
+    // best-effort allocation because we must drop the listener before Chrome
+    // can bind the port, so another process could theoretically claim it in
+    // the gap. We keep the race local to the macOS no-activate path.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Failed to reserve a local DevTools port: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to read reserved local DevTools port: {}", e))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+#[cfg(target_os = "macos")]
+fn find_pid_by_command_substring(needle: &str) -> Option<u32> {
+    let output = Command::new("ps")
+        .args(["axww", "-o", "pid=,command="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            if !line.contains(needle) {
+                return None;
+            }
+            if line.contains(" --type=") {
+                return None;
+            }
+            line.split_whitespace().next()?.parse::<u32>().ok()
+        })
+}
+
+fn wait_for_ws_url_from_stderr_file(stderr_log_path: &Path, timeout: Duration) -> Option<String> {
+    let deadline = std::time::Instant::now() + timeout;
+    let prefix = "DevTools listening on ";
+
+    while std::time::Instant::now() < deadline {
+        if let Ok(content) = std::fs::read_to_string(stderr_log_path) {
+            for line in content.lines() {
+                if let Some(url) = line.strip_prefix(prefix) {
+                    return Some(url.trim().to_string());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    None
+}
+
+#[cfg(unix)]
+fn is_pid_running(pid: u32) -> bool {
+    unsafe {
+        libc::kill(pid as i32, 0) == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+#[cfg(not(unix))]
+fn is_pid_running(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn force_kill_pid(pid: u32) {
+    unsafe {
+        let _ = libc::kill(pid as i32, libc::SIGTERM);
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    while std::time::Instant::now() < deadline {
+        if !is_pid_running(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    unsafe {
+        let _ = libc::kill(pid as i32, libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn force_kill_pid(_pid: u32) {}
 
 fn wait_for_ws_url(reader: BufReader<std::process::ChildStderr>) -> Result<String, String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -258,10 +543,7 @@ fn wait_for_ws_url(reader: BufReader<std::process::ChildStderr>) -> Result<Strin
         stderr_lines.push(line);
     }
 
-    Err(chrome_launch_error(
-        "Chrome exited before providing DevTools URL",
-        &stderr_lines,
-    ))
+    Err(chrome_launch_error("Chrome exited before providing DevTools URL", &stderr_lines))
 }
 
 fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
@@ -310,11 +592,7 @@ fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
     format!(
         "{}\nChrome stderr:\n  {}{}",
         message,
-        relevant
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("\n  "),
+        relevant.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n  "),
         hint
     )
 }
@@ -322,31 +600,21 @@ fn chrome_launch_error(message: &str, stderr_lines: &[String]) -> String {
 pub fn find_chrome() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        let candidates = [
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        ];
-        for c in &candidates {
-            let p = PathBuf::from(c);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-
-        if let Some(p) = find_playwright_chromium() {
-            return Some(p);
-        }
+        return find_chrome_install().map(|chrome| chrome.executable_path);
     }
 
+    #[cfg(not(target_os = "macos"))]
+    {
+        find_chrome_non_macos()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn find_chrome_non_macos() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        let candidates = [
-            "google-chrome",
-            "google-chrome-stable",
-            "chromium-browser",
-            "chromium",
-        ];
+        let candidates =
+            ["google-chrome", "google-chrome-stable", "chromium-browser", "chromium"];
         for name in &candidates {
             if let Ok(output) = Command::new("which").arg(name).output() {
                 if output.status.success() {
@@ -386,15 +654,44 @@ pub fn find_chrome() -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn find_chrome_install() -> Option<ResolvedChromePath> {
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ];
+        for c in &candidates {
+            let p = PathBuf::from(c);
+            if p.is_file() {
+                return Some(ResolvedChromePath {
+                    app_bundle: app_bundle_for_executable(&p),
+                    executable_path: p,
+                });
+            }
+        }
+
+        if let Some(p) = find_playwright_chromium() {
+            return Some(ResolvedChromePath {
+                app_bundle: app_bundle_for_executable(&p),
+                executable_path: p,
+            });
+        }
+    }
+
+    None
+}
+
 pub async fn discover_cdp_url(port: u16) -> Result<String, String> {
     let url = format!("http://127.0.0.1:{}/json/version", port);
 
-    let body = tokio::time::timeout(Duration::from_secs(2), async {
-        reqwest_get_string(&url).await
-    })
-    .await
-    .map_err(|_| format!("Timeout connecting to CDP on port {}", port))?
-    .map_err(|e| format!("Failed to connect to CDP on port {}: {}", port, e))?;
+    let body =
+        tokio::time::timeout(Duration::from_secs(2), async { reqwest_get_string(&url).await })
+            .await
+            .map_err(|_| format!("Timeout connecting to CDP on port {}", port))?
+            .map_err(|e| format!("Failed to connect to CDP on port {}: {}", port, e))?;
 
     let info: BrowserVersionInfo = serde_json::from_str(&body)
         .map_err(|e| format!("Invalid /json/version response: {}", e))?;
@@ -512,7 +809,10 @@ fn should_disable_sandbox(existing_args: &[String]) -> bool {
 
         // Generic container detection: cgroup contains docker/kubepods/lxc
         if let Ok(cgroup) = std::fs::read_to_string("/proc/1/cgroup") {
-            if cgroup.contains("docker") || cgroup.contains("kubepods") || cgroup.contains("lxc") {
+            if cgroup.contains("docker")
+                || cgroup.contains("kubepods")
+                || cgroup.contains("lxc")
+            {
                 return true;
             }
         }
@@ -542,18 +842,11 @@ fn find_playwright_chromium() -> Option<PathBuf> {
             let mut matches: Vec<PathBuf> = entries
                 .filter_map(|e| e.ok())
                 .filter(|e| {
-                    e.file_name()
-                        .to_str()
-                        .map(|n| n.starts_with("chromium-"))
-                        .unwrap_or(false)
+                    e.file_name().to_str().map(|n| n.starts_with("chromium-")).unwrap_or(false)
                 })
                 .filter_map(|e| {
                     let candidate = build_playwright_binary_path(&e.path());
-                    if candidate.exists() {
-                        Some(candidate)
-                    } else {
-                        None
-                    }
+                    if candidate.exists() { Some(candidate) } else { None }
                 })
                 .collect();
             // Sort descending so the newest version wins
@@ -671,10 +964,7 @@ mod tests {
 
     #[test]
     fn test_build_args_headless_includes_headless_flag() {
-        let opts = LaunchOptions {
-            headless: true,
-            ..Default::default()
-        };
+        let opts = LaunchOptions { headless: true, ..Default::default() };
         let result = build_chrome_args(&opts).unwrap();
         assert!(result.args.iter().any(|a| a == "--headless=new"));
         assert!(result.args.iter().any(|a| a == "--window-size=1280,720"));
@@ -687,10 +977,7 @@ mod tests {
 
     #[test]
     fn test_build_args_headed_no_headless_flag() {
-        let opts = LaunchOptions {
-            headless: false,
-            ..Default::default()
-        };
+        let opts = LaunchOptions { headless: false, ..Default::default() };
         let result = build_chrome_args(&opts).unwrap();
         assert!(!result.args.iter().any(|a| a.contains("--headless")));
         assert!(!result.args.iter().any(|a| a.starts_with("--window-size=")));
@@ -707,10 +994,7 @@ mod tests {
         let result = build_chrome_args(&opts).unwrap();
         let dir = result.temp_user_data_dir.as_ref().unwrap();
         assert!(dir.exists());
-        assert!(result
-            .args
-            .iter()
-            .any(|a| a.starts_with("--user-data-dir=")));
+        assert!(result.args.iter().any(|a| a.starts_with("--user-data-dir=")));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -722,10 +1006,7 @@ mod tests {
         };
         let result = build_chrome_args(&opts).unwrap();
         assert!(result.temp_user_data_dir.is_none());
-        assert!(result
-            .args
-            .iter()
-            .any(|a| a == "--user-data-dir=/tmp/my-profile"));
+        assert!(result.args.iter().any(|a| a == "--user-data-dir=/tmp/my-profile"));
     }
 
     #[test]
@@ -762,10 +1043,12 @@ mod tests {
     fn test_build_args_disables_translate() {
         let opts = LaunchOptions::default();
         let result = build_chrome_args(&opts).unwrap();
-        assert!(result
-            .args
-            .iter()
-            .any(|a| a.contains("--disable-features") && a.contains("Translate")));
+        assert!(
+            result
+                .args
+                .iter()
+                .any(|a| a.contains("--disable-features") && a.contains("Translate"))
+        );
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -787,10 +1070,7 @@ mod tests {
             !result.args.iter().any(|a| a.contains("--window-size")),
             "window-size should be omitted when extensions force headed mode"
         );
-        assert!(result
-            .args
-            .iter()
-            .any(|a| a.starts_with("--load-extension=")));
+        assert!(result.args.iter().any(|a| a.starts_with("--load-extension=")));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -808,10 +1088,7 @@ mod tests {
             !result.args.iter().any(|a| a.contains("--headless")),
             "headless flag should not be present in headed mode"
         );
-        assert!(result
-            .args
-            .iter()
-            .any(|a| a.starts_with("--load-extension=")));
+        assert!(result.args.iter().any(|a| a.starts_with("--load-extension=")));
         if let Some(ref dir) = result.temp_user_data_dir {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -819,10 +1096,8 @@ mod tests {
 
     #[test]
     fn test_chrome_process_drop_cleans_temp_dir() {
-        let dir = std::env::temp_dir().join(format!(
-            "agent-browser-chrome-drop-test-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir()
+            .join(format!("agent-browser-chrome-drop-test-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::create_dir_all(&dir);
         assert!(dir.exists());
 
@@ -838,8 +1113,9 @@ mod tests {
                 .spawn()
                 .unwrap();
             let _process = ChromeProcess {
-                child,
+                handle: ChromeHandle::Child(child),
                 ws_url: String::new(),
+                temp_stderr_log: None,
                 temp_user_data_dir: Some(dir.clone()),
             };
             // _process dropped here

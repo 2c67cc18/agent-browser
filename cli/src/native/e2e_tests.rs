@@ -7,9 +7,13 @@
 //! Run serially to avoid Chrome instance contention:
 //!   cargo test e2e -- --ignored --test-threads=1
 
+use std::time::{Duration, Instant};
+use std::{path::Path, process::Command};
+
 use serde_json::{json, Value};
 
 use super::actions::{execute_command, DaemonState};
+use super::cdp::chrome::discover_cdp_url;
 
 fn assert_success(resp: &Value) {
     assert_eq!(
@@ -22,6 +26,51 @@ fn assert_success(resp: &Value) {
 
 fn get_data(resp: &Value) -> &Value {
     resp.get("data").expect("Missing 'data' in response")
+}
+
+fn wait_for_remote_debugging_port_by_profile_dir(profile_dir: &Path, timeout: Duration) -> Option<u16> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(port) = find_remote_debugging_port_by_profile_dir(profile_dir) {
+            return Some(port);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    None
+}
+
+fn find_remote_debugging_port_by_profile_dir(profile_dir: &Path) -> Option<u16> {
+    let needle = format!("--user-data-dir={}", profile_dir.display());
+    let output = Command::new("ps")
+        .args(["axww", "-o", "command="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    String::from_utf8_lossy(&output.stdout).lines().find_map(|line| {
+        if !line.contains(&needle) || line.contains(" --type=") {
+            return None;
+        }
+
+        line.split_whitespace().find_map(|arg| {
+            arg.strip_prefix("--remote-debugging-port=")
+                .and_then(|port| port.parse::<u16>().ok())
+                .filter(|port| *port != 0)
+        })
+    })
+}
+
+async fn wait_for_cdp_disconnect(port: u16, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if discover_cdp_url(port).await.is_err() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1473,6 +1522,88 @@ async fn e2e_profile_cookie_persistence() {
         let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
         assert_success(&resp);
     }
+
+    let _ = std::fs::remove_dir_all(&profile_dir);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore]
+async fn e2e_no_activate_launch_and_interact() {
+    let mut state = DaemonState::new();
+    let profile_dir = std::env::temp_dir().join(format!(
+        "agent-browser-no-activate-close-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&profile_dir).unwrap();
+
+    let html = concat!(
+        "<html><body>",
+        "<input id='name' value=''>",
+        "<input id='agree' type='checkbox'>",
+        "</body></html>"
+    );
+
+    let resp = execute_command(
+        &json!({
+            "id": "1",
+            "action": "launch",
+            "headless": false,
+            "noActivate": true,
+            "profile": profile_dir.display().to_string()
+        }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    let devtools_port =
+        wait_for_remote_debugging_port_by_profile_dir(&profile_dir, Duration::from_secs(5))
+            .expect("Remote debugging port should appear for no-activate launch");
+
+    let resp = execute_command(
+        &json!({ "id": "2", "action": "setcontent", "html": html }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "2b", "action": "wait", "selector": "#agree" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "3", "action": "fill", "selector": "#name", "value": "Alice" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "4", "action": "click", "selector": "#agree" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+
+    let resp = execute_command(
+        &json!({ "id": "5", "action": "evaluate", "script": "({ name: document.querySelector('#name').value, agree: document.querySelector('#agree').checked })" }),
+        &mut state,
+    )
+    .await;
+    assert_success(&resp);
+    assert_eq!(get_data(&resp)["result"]["name"], "Alice");
+    assert_eq!(get_data(&resp)["result"]["agree"], true);
+
+    let resp = execute_command(&json!({ "id": "99", "action": "close" }), &mut state).await;
+    assert_success(&resp);
+    assert!(
+        wait_for_cdp_disconnect(devtools_port, Duration::from_secs(5)).await,
+        "CDP endpoint on port {} should stop responding after Browser.close",
+        devtools_port
+    );
 
     let _ = std::fs::remove_dir_all(&profile_dir);
 }

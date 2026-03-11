@@ -83,6 +83,9 @@ fn validate_lightpanda_options(options: &LaunchOptions) -> Result<(), String> {
             "Custom Chrome arguments (--args) are not supported with Lightpanda".to_string(),
         );
     }
+    if options.no_activate {
+        return Err("--no-activate is only supported with native Chrome on macOS".to_string());
+    }
     Ok(())
 }
 
