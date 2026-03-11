@@ -921,16 +921,43 @@ pub fn parse_command(args: &[String], flags: &Flags) -> Result<Value, ParseError
 
         // === Window ===
         "window" => {
-            const VALID: &[&str] = &["new"];
+            const VALID: &[&str] = &["new", "list", "use", "close"];
             match rest.first().copied() {
                 Some("new") => Ok(json!({ "id": id, "action": "window_new" })),
+                Some("list") => Ok(json!({ "id": id, "action": "window_list" })),
+                Some("use") => {
+                    let ident = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
+                        context: "window use".to_string(),
+                        usage: "window use <window-id|target-id>",
+                    })?;
+                    let mut cmd = json!({ "id": id, "action": "window_use" });
+                    if let Ok(window_id) = ident.parse::<i64>() {
+                        cmd["windowId"] = json!(window_id);
+                    } else {
+                        cmd["targetId"] = json!(ident);
+                    }
+                    Ok(cmd)
+                }
+                Some("close") => {
+                    let ident = rest.get(1).ok_or_else(|| ParseError::MissingArguments {
+                        context: "window close".to_string(),
+                        usage: "window close <window-id|target-id>",
+                    })?;
+                    let mut cmd = json!({ "id": id, "action": "window_close" });
+                    if let Ok(window_id) = ident.parse::<i64>() {
+                        cmd["windowId"] = json!(window_id);
+                    } else {
+                        cmd["targetId"] = json!(ident);
+                    }
+                    Ok(cmd)
+                }
                 Some(sub) => Err(ParseError::UnknownSubcommand {
                     subcommand: sub.to_string(),
                     valid_options: VALID,
                 }),
                 None => Err(ParseError::MissingArguments {
                     context: "window".to_string(),
-                    usage: "window <new>",
+                    usage: "window <new|list|use|close>",
                 }),
             }
         }
@@ -2143,6 +2170,26 @@ mod tests {
     fn test_cookies_get() {
         let cmd = parse_command(&args("cookies"), &default_flags()).unwrap();
         assert_eq!(cmd["action"], "cookies_get");
+    }
+
+    #[test]
+    fn test_window_list() {
+        let cmd = parse_command(&args("window list"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "window_list");
+    }
+
+    #[test]
+    fn test_window_use_numeric_id() {
+        let cmd = parse_command(&args("window use 12345"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "window_use");
+        assert_eq!(cmd["windowId"], 12345);
+    }
+
+    #[test]
+    fn test_window_close_target_id() {
+        let cmd = parse_command(&args("window close target-abc"), &default_flags()).unwrap();
+        assert_eq!(cmd["action"], "window_close");
+        assert_eq!(cmd["targetId"], "target-abc");
     }
 
     #[test]
